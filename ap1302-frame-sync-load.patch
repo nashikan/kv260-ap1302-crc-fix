@@ -1,0 +1,531 @@
+media: i2c: ap1302: load the firmware in step with the preview frames
+
+Avoid random SIP_CRC mismatches by keeping the firmware writes away from
+the AP1302 frame boundaries and from its internal stage processing.
+Only the validated firmware (79324 bytes, CRC 0xa152) is loaded this way;
+any other firmware is loaded as before. The final CRC check and the limit
+of 3 attempts are unchanged.
+
+Base: Ubuntu linux-xilinx-zynqmp, tag Ubuntu-xilinx-zynqmp-5.15.0-1080.84,
+      drivers/media/i2c/ap1302.c
+License: GPL-2.0-only (same as the original file)
+---
+--- a/drivers/media/i2c/ap1302.c
++++ b/drivers/media/i2c/ap1302.c
+@@ -15,6 +15,7 @@
+ #include <linux/gpio.h>
+ #include <linux/i2c.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
+ #include <linux/media.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -423,6 +424,7 @@
+ 	struct regmap *regmap16;
+ 	struct regmap *regmap32;
+ 	u32 reg_page;
++	bool fw_synced;		/* last firmware load was frame-synchronised */
+ 
+ 	const struct firmware *fw;
+ 
+@@ -460,6 +462,103 @@
+ 
+ #define MAX_FW_LOAD_RETRIES 3
+ 
++/* -----------------------------------------------------------------------------
++ * Frame-synchronised firmware load (CRC mismatch avoidance)
++ *
++ * Background (measured on one KV260 + AR1335):
++ * once the firmware data has reached the stage where the AP1302 starts its
++ * preview output by itself, the final SIP_CRC is sometimes wrong although the
++ * received data is intact. A mismatch happened only
++ *  (1) when a host write was in progress while the HINF frame counter
++ *      (FRAME_CNT bits 15:8) changed (about 1.2 % per such event), and
++ *  (2) while the firmware processed a new BOOTDATA_STAGE (shortly after some
++ *      4 KiB boundaries of the data, and when the output starts).
++ * Writes that end before the counter change or start after it never failed.
++ *
++ * The synchronised load therefore
++ *  - writes in small pieces that never cross a 4 KiB boundary,
++ *  - from AP1302_FWS_FROM on, stops at every 4 KiB boundary until
++ *    BOOTDATA_STAGE has been stable for AP1302_FWS_QUIET_MS,
++ *  - after AP1302_FWS_STREAM waits for the preview output to start and for
++ *    AP1302_FWS_SETTLE frames with a normal period,
++ *  - then writes only inside a window of each frame: start at least
++ *    AP1302_FWS_START_US after the detected counter change and end (predicted
++ *    with the longest write seen so far) within AP1302_FWS_END_US after the
++ *    earliest possible change time,
++ *    AP1302_FWS_END_US limits the prediction made before a write, it is not a
++ *    limit of the real end: a write that ends later than predicted is accepted
++ *    as long as the counter did not change (the next change comes at least
++ *    AP1302_FWS_PERIOD_MIN_US after the previous one),
++ *  - reads FRAME_CNT after every write and abandons the attempt (chip reset,
++ *    new attempt) if it changed, or could not be read: the data written while
++ *    the counter changed cannot be checked otherwise.
++ * Every wait is bounded; on any doubt the attempt ends with -EAGAIN and the
++ * normal retry loop resets the chip. The final CRC check is unchanged.
++ *
++ * The offsets and the frame period are properties of the firmware that was
++ * validated. The synchronised load is used only for firmware listed in
++ * ap1302_fws_validated[] (or when forced with fw_sync=2); other firmware is
++ * loaded as before.
++ */
++#define AP1302_FWS_CHUNK		128	/* bytes per write (even); 128 B: 3.1 ms at 400 kHz */
++#define AP1302_FWS_FROM			49152	/* data offset: start of the stage waits */
++#define AP1302_FWS_STREAM		53248	/* data offset: output starts after it */
++#define AP1302_FWS_QUIET_MS		100	/* BOOTDATA_STAGE stable for */
++#define AP1302_FWS_QUIET_MAX_MS		1500
++#define AP1302_FWS_SETTLE		3	/* normal frames after the output start */
++#define AP1302_FWS_SETTLE_MAX_MS	2000
++#define AP1302_FWS_START_US		3000
++#define AP1302_FWS_END_US		20000
++#define AP1302_FWS_POLL_US		100
++#define AP1302_FWS_UNC_MAX_US		1000	/* uncertainty of a detected change */
++#define AP1302_FWS_PERIOD_MIN_US	31000
++#define AP1302_FWS_PERIOD_MAX_US	36000
++#define AP1302_FWS_NOFRAME_MS		100
++#define AP1302_FWS_MAX_SKIP		10
++#define AP1302_FWS_MAX_RERR		3
++#define AP1302_FWS_ATTEMPT_MAX_MS	15000	/* data transfer of one attempt, checked before every write */
++
++static const struct {
++	u32 size;	/* file size */
++	u16 pll_init_size;
++	u16 crc;
++} ap1302_fws_validated[] = {
++	{ 79324, 192, 0xa152 },	/* AR1335 firmware validated on KV260 (2026-12) */
++};
++
++static int ap1302_fw_sync = 1;
++module_param_named(fw_sync, ap1302_fw_sync, int, 0644);
++MODULE_PARM_DESC(fw_sync,
++		 "Frame-synchronised firmware load: 0=off, 1=validated firmware only (default), 2=always");
++
++struct ap1302_fws {
++	u32 off;		/* data bytes written (pll init included) */
++	u32 qdone;		/* last 4 KiB boundary with a stage wait */
++	bool streaming;		/* output start seen, frames settled */
++	bool synced;		/* td/tp belong to the current frame */
++	u32 fc;			/* last FRAME_CNT value */
++	u32 wfc;		/* FRAME_CNT before the current write */
++	ktime_t t0;		/* start of the transfer */
++	ktime_t td;		/* read that saw the last change */
++	ktime_t tp;		/* read before it: earliest change time */
++	ktime_t tdprev;
++	ktime_t ws;		/* start of the current write, 0 if not checked */
++	s64 est_us;		/* predicted duration of a write */
++	ktime_t pred;		/* predicted end of the current write */
++	unsigned int skrun;
++	unsigned int rerr_run;
++	/* statistics for the log */
++	unsigned int frames;
++	unsigned int writes;
++	unsigned int skips;
++	unsigned int defers;	/* no room left in the frame: next frame */
++	unsigned int over;	/* writes that ended after the predicted end */
++	unsigned int late;	/* writes that ended after AP1302_FWS_END_US */
++	s64 wr_max_us;
++	s64 end_max_us;
++	const char *why;
++};
++
+ static const struct ap1302_format_info supported_video_formats[] = {
+ 	{
+ 		.code = MEDIA_BUS_FMT_UYVY8_1X16,
+@@ -2499,6 +2598,226 @@
+ 	return 0;
+ }
+ 
++static int ap1302_fws_abort(struct ap1302_fws *fs, const char *why)
++{
++	fs->why = why;
++	return -EAGAIN;
++}
++
++/* Wait for the next FRAME_CNT change and check that the frame is usable. */
++static int ap1302_fws_wait_frame(struct ap1302_device *ap1302,
++				 struct ap1302_fws *fs)
++{
++	ktime_t t0 = ktime_get(), tp = 0;	/* tp = 0: no read in this frame */
++
++	for (;;) {
++		ktime_t before = ktime_get();
++		u32 f = 0;
++
++		if (ap1302_read(ap1302, AP1302_FRAME_CNT, &f)) {
++			if (++fs->rerr_run >= AP1302_FWS_MAX_RERR)
++				return ap1302_fws_abort(fs, "read error");
++			tp = 0;		/* change time unknown */
++		} else if (f != fs->fc) {
++			u32 step = ((f >> 8) - (fs->fc >> 8)) & 0xff;
++			bool brac = (f & 0xff) != (fs->fc & 0xff);
++			s64 unc, per;
++
++			fs->rerr_run = 0;
++			fs->tdprev = fs->td;
++			fs->td = ktime_get();
++			fs->tp = tp ? tp : t0;
++			fs->fc = f;
++			fs->frames++;
++			unc = ktime_us_delta(fs->td, fs->tp);
++			per = fs->tdprev ? ktime_us_delta(fs->td, fs->tdprev) : 0;
++			if (tp && unc <= AP1302_FWS_UNC_MAX_US && step == 1 &&
++			    !brac && per >= AP1302_FWS_PERIOD_MIN_US &&
++			    per <= AP1302_FWS_PERIOD_MAX_US) {
++				fs->skrun = 0;
++				fs->synced = true;
++				return 0;
++			}
++			/* not usable: missed/extra change, odd period, too uncertain */
++			fs->skips++;
++			if (++fs->skrun >= AP1302_FWS_MAX_SKIP)
++				return ap1302_fws_abort(fs, "no regular frames");
++			t0 = ktime_get();
++			tp = before;
++			continue;
++		} else {
++			fs->rerr_run = 0;
++			tp = before;
++		}
++		if (ktime_ms_delta(ktime_get(), t0) >= AP1302_FWS_NOFRAME_MS)
++			return ap1302_fws_abort(fs, "no frame");
++		usleep_range(AP1302_FWS_POLL_US, AP1302_FWS_POLL_US + 20);
++	}
++}
++
++/*
++ * At a 4 KiB boundary: wait until BOOTDATA_STAGE is stable. After
++ * AP1302_FWS_STREAM also wait for the output start and AP1302_FWS_SETTLE
++ * normal frames.
++ */
++static int ap1302_fws_quiet(struct ap1302_device *ap1302, struct ap1302_fws *fs)
++{
++	ktime_t t0 = ktime_get(), last;
++	u32 bs = 0, b;
++
++	ap1302_read(ap1302, AP1302_BOOTDATA_STAGE, &bs);
++	last = ktime_get();
++	for (;;) {
++		usleep_range(2000, 2200);
++		b = bs;
++		/* a stage that cannot be read does not count as stable */
++		if (ap1302_read(ap1302, AP1302_BOOTDATA_STAGE, &b) || b != bs) {
++			bs = b;
++			last = ktime_get();
++		}
++		if (ktime_ms_delta(ktime_get(), last) >= AP1302_FWS_QUIET_MS)
++			break;
++		if (ktime_ms_delta(ktime_get(), t0) >= AP1302_FWS_QUIET_MAX_MS)
++			return ap1302_fws_abort(fs, "stage not stable");
++	}
++
++	if (fs->off == AP1302_FWS_STREAM && !fs->streaming) {
++		ktime_t ts = ktime_get();
++		unsigned int ok = 0;
++		u32 f = 0;
++
++		ap1302_read(ap1302, AP1302_FRAME_CNT, &f);
++		fs->fc = f;
++		fs->td = 0;
++		while (ok < AP1302_FWS_SETTLE) {
++			int ret;
++
++			if (ktime_ms_delta(ktime_get(), ts) >=
++			    AP1302_FWS_SETTLE_MAX_MS)
++				return ap1302_fws_abort(fs, "output did not start");
++			fs->skrun = 0;
++			ret = ap1302_fws_wait_frame(ap1302, fs);
++			if (ret && !strcmp(fs->why, "no frame")) {
++				fs->why = NULL;	/* output not started yet */
++				continue;
++			}
++			if (ret)
++				return ret;
++			ok++;
++		}
++		fs->streaming = true;
++	}
++	fs->synced = false;
++	return 0;
++}
++
++/* Before a write: limit its size, stage waits, wait for the frame window. */
++static int ap1302_fws_pre(struct ap1302_device *ap1302, struct ap1302_fws *fs,
++			  unsigned int *size)
++{
++	int ret;
++
++	*size = min3(*size, ((fs->off | 4095) + 1) - fs->off,
++		     (unsigned int)AP1302_FWS_CHUNK);
++	if (ktime_ms_delta(ktime_get(), fs->t0) >= AP1302_FWS_ATTEMPT_MAX_MS)
++		return ap1302_fws_abort(fs, "attempt time limit");
++	if (fs->off < AP1302_FWS_FROM)
++		return 0;
++	if (!(fs->off & 4095) && fs->off != fs->qdone) {
++		ret = ap1302_fws_quiet(ap1302, fs);
++		if (ret)
++			return ret;
++		fs->qdone = fs->off;
++	}
++	if (!fs->streaming)
++		return 0;
++
++	for (;;) {
++		ktime_t now;
++		u32 f = 0;
++
++		/*
++		 * A write longer than the window can never be placed: stop instead
++		 * of waiting for a frame that has room for it.
++		 */
++		if (fs->est_us > AP1302_FWS_END_US - AP1302_FWS_START_US)
++			return ap1302_fws_abort(fs, "writes too slow for the frame window");
++		if (ktime_ms_delta(ktime_get(), fs->t0) >= AP1302_FWS_ATTEMPT_MAX_MS)
++			return ap1302_fws_abort(fs, "attempt time limit");
++		if (!fs->synced) {
++			ret = ap1302_fws_wait_frame(ap1302, fs);
++			if (ret)
++				return ret;
++		}
++		now = ktime_get();
++		if (ktime_before(now, ktime_add_us(fs->td, AP1302_FWS_START_US))) {
++			s64 us = ktime_us_delta(ktime_add_us(fs->td,
++							     AP1302_FWS_START_US),
++						now);
++
++			usleep_range(us, us + 50);
++			now = ktime_get();
++		}
++		/* predicted end against the earliest possible change time */
++		fs->pred = ktime_add_us(now, fs->est_us);
++		if (ktime_after(fs->pred,
++				ktime_add_us(fs->tp, AP1302_FWS_END_US))) {
++			fs->defers++;
++			fs->synced = false;	/* no room left: next frame */
++			continue;
++		}
++		if (ap1302_read(ap1302, AP1302_FRAME_CNT, &f)) {
++			if (++fs->rerr_run >= AP1302_FWS_MAX_RERR)
++				return ap1302_fws_abort(fs, "read error");
++			fs->synced = false;
++			continue;
++		}
++		fs->rerr_run = 0;
++		if (f != fs->fc) {
++			/* a change the wait did not see: use the next frame */
++			fs->fc = f;
++			fs->td = 0;
++			fs->synced = false;
++			continue;
++		}
++		break;
++	}
++	fs->wfc = fs->fc;
++	fs->ws = ktime_get();
++	return 0;
++}
++
++/* After a write: duration, and no counter change during the write. */
++static int ap1302_fws_post(struct ap1302_device *ap1302, struct ap1302_fws *fs)
++{
++	ktime_t we = ktime_get();
++	s64 d, end;
++	u32 f = 0;
++
++	if (!fs->ws)
++		return 0;
++	d = ktime_us_delta(we, fs->ws);
++	end = ktime_us_delta(we, fs->tp);
++	fs->ws = 0;
++	fs->writes++;
++	if (ktime_after(we, fs->pred))
++		fs->over++;
++	if (end > AP1302_FWS_END_US)
++		fs->late++;
++	fs->wr_max_us = max(fs->wr_max_us, d);
++	fs->end_max_us = max(fs->end_max_us, end);
++	fs->est_us = max(fs->est_us, d + 300);
++	if (ap1302_read(ap1302, AP1302_FRAME_CNT, &f))
++		return ap1302_fws_abort(fs, "read error after write");
++	if (f != fs->wfc) {
++		dev_warn(ap1302->dev,
++			 "firmware load: frame counter changed during the write at %u (%u us after the frame start), retrying\n",
++			 fs->off, (unsigned int)end);
++		return ap1302_fws_abort(fs, "frame counter changed during a write");
++	}
++	return 0;
++}
++
+ /*
+  * ap1302_write_fw_window() - Write a piece of firmware to the AP1302
+  * @win_pos: Firmware load window current position
+@@ -2511,7 +2830,8 @@
+  * keeping track of the window position in the @win_pos argument.
+  */
+ static int ap1302_write_fw_window(struct ap1302_device *ap1302, const u8 *buf,
+-				  u32 len, unsigned int *win_pos)
++				  u32 len, unsigned int *win_pos,
++				  struct ap1302_fws *fs)
+ {
+ 	while (len > 0) {
+ 		unsigned int write_addr;
+@@ -2525,6 +2845,12 @@
+ 		write_addr = *win_pos + AP1302_FW_WINDOW_OFFSET;
+ 		write_size = min(len, AP1302_FW_WINDOW_SIZE - *win_pos);
+ 
++		if (fs) {
++			ret = ap1302_fws_pre(ap1302, fs, &write_size);
++			if (ret)
++				return ret;
++		}
++
+ 		ret = regmap_raw_write(ap1302->regmap16, write_addr, buf,
+ 				       write_size);
+ 		if (ret)
+@@ -2536,11 +2862,36 @@
+ 		*win_pos += write_size;
+ 		if (*win_pos >= AP1302_FW_WINDOW_SIZE)
+ 			*win_pos = 0;
++
++		if (fs) {
++			fs->off += write_size;
++			ret = ap1302_fws_post(ap1302, fs);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static bool ap1302_fws_use(struct ap1302_device *ap1302)
++{
++	const struct ap1302_firmware_header *hdr =
++		(const struct ap1302_firmware_header *)ap1302->fw->data;
++	unsigned int i;
++
++	if (ap1302_fw_sync <= 0)
++		return false;
++	if (ap1302_fw_sync >= 2)
++		return true;
++	for (i = 0; i < ARRAY_SIZE(ap1302_fws_validated); ++i)
++		if (ap1302->fw->size == ap1302_fws_validated[i].size &&
++		    hdr->pll_init_size == ap1302_fws_validated[i].pll_init_size &&
++		    hdr->crc == ap1302_fws_validated[i].crc)
++			return true;
++	return false;
++}
++
+ static int ap1302_load_firmware(struct ap1302_device *ap1302)
+ {
+ 	const struct ap1302_firmware_header *fw_hdr;
+@@ -2548,12 +2899,23 @@
+ 	const u8 *fw_data;
+ 	unsigned int win_pos = 0;
+ 	unsigned int crc;
++	unsigned int err;
++	struct ap1302_fws fws = { };
++	struct ap1302_fws *fs = NULL;
+ 	int ret;
+ 
+ 	fw_hdr = (const struct ap1302_firmware_header *)ap1302->fw->data;
+ 	fw_data = (u8 *)&fw_hdr[1];
+ 	fw_size = ap1302->fw->size - sizeof(*fw_hdr);
+ 
++	/*
++	 * The chip was reset (power cycle) before this attempt: its register
++	 * page is back to the default, forget the cached one so that the next
++	 * paged access writes the page again (matters for a retry after the
++	 * boot check below, which follows paged accesses in ap1302_stall()).
++	 */
++	ap1302->reg_page = 0;
++
+ 	/* Clear the CRC register. */
+ 	ret = ap1302_write(ap1302, AP1302_SIP_CRC, 0xffff, NULL);
+ 	if (ret)
+@@ -2564,7 +2926,7 @@
+ 	 * apply the basic_init_hp settings, and wait 1ms for the PLL to lock.
+ 	 */
+ 	ret = ap1302_write_fw_window(ap1302, fw_data, fw_hdr->pll_init_size,
+-				     &win_pos);
++				     &win_pos, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2575,8 +2937,26 @@
+ 	usleep_range(1000, 2000);
+ 
+ 	/* Load the rest of the bootdata content and verify the CRC. */
++	ap1302->fw_synced = ap1302_fws_use(ap1302);
++	if (ap1302->fw_synced) {
++		fs = &fws;
++		fs->off = fw_hdr->pll_init_size;
++		fs->t0 = ktime_get();
++		fs->est_us = AP1302_FWS_CHUNK * 25 + 500;
++	}
+ 	ret = ap1302_write_fw_window(ap1302, fw_data + fw_hdr->pll_init_size,
+-				     fw_size - fw_hdr->pll_init_size, &win_pos);
++				     fw_size - fw_hdr->pll_init_size, &win_pos,
++				     fs);
++	if (ret == -EAGAIN && fs)
++		dev_warn(ap1302->dev,
++			 "firmware load stopped at %u/%u: %s\n",
++			 fs->off, fw_size, fs->why ? fs->why : "?");
++	if (fs)
++		dev_dbg(ap1302->dev,
++			"firmware load: synchronised, ret %d, %lld ms, %u frames (%u skipped), %u writes, %u deferred, %u over prediction, %u late, write max %lld us, end max %lld us\n",
++			ret, ktime_ms_delta(ktime_get(), fs->t0), fs->frames,
++			fs->skips, fs->writes, fs->defers, fs->over, fs->late,
++			fs->wr_max_us, fs->end_max_us);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2606,6 +2986,21 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Boot check (read only, synchronised load of a validated firmware
++	 * only, the plain load stays as before): the firmware reports a failed
++	 * boot in the ERROR register (seen as 0x0019 when the boot failed during
++	 * tests); after a good boot it reads 0. A failed boot gets a new attempt.
++	 */
++	err = 0;
++	ret = fs ? ap1302_read(ap1302, AP1302_ERROR, &err) : 0;
++	if (ret)
++		return ret;
++	if (fs && err) {
++		dev_warn(ap1302->dev, "firmware boot failed: error 0x%04x\n", err);
++		return -EAGAIN;
++	}
++
+ 	/* Adjust MIPI TCLK timings */
+ 	return ap1302_set_mipi_t3_clk(ap1302);
+ }
+@@ -2641,6 +3036,7 @@
+ static int ap1302_hw_init(struct ap1302_device *ap1302)
+ {
+ 	unsigned int retries;
++	ktime_t t0;
+ 	int ret;
+ 
+ 	/* Request and validate the firmware. */
+@@ -2660,6 +3056,7 @@
+ 	 * Load the firmware, retrying in case of CRC errors. The AP1302 is
+ 	 * reset with a full power cycle between each attempt.
+ 	 */
++	t0 = ktime_get();
+ 	for (retries = 0; retries < MAX_FW_LOAD_RETRIES; ++retries) {
+ 		ret = ap1302_power_on(ap1302);
+ 		if (ret < 0)
+@@ -2686,6 +3083,10 @@
+ 		goto error_power_sensors;
+ 	}
+ 
++	dev_info(ap1302->dev, "firmware loaded at attempt %u (%s), %lld ms\n",
++		 retries + 1, ap1302->fw_synced ? "frame-synchronised" : "plain",
++		 ktime_ms_delta(ktime_get(), t0));
++
+ 	return 0;
+ 
+ error_power:
